@@ -1,0 +1,33 @@
+name: publish-apk-release
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - ".github/workflows/publish-apk-release.yml"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build-apk #3 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: luci-app-nikki-concord-0.1.1-r3_aarch64_cortex-a53
+          run-id: 52925641709
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dist
+      - name: Create public release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          ls -la dist
+          gh release create zx279133-r3 dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "luci-app-nikki-concord 0.1.1-r3 (ZX279133 aarch64, Tailscale panel + NPU offload)" \
+            --notes "First working ZX279133 aarch64 apk build (build-apk #3). Includes the Tailscale dashboard-port admission patch and the ZX279133 NPU direct-TUN offload helper (kmod-nnp /dev/nnp)."
