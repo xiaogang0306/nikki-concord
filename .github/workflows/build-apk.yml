@@ -110,19 +110,36 @@ jobs:
           file /build/dist/concord
           readelf -l /build/dist/concord | grep -E "INTERP|LOAD" || true
 
-      - name: Build OpenWrt apk
+      - name: "Build host po2lmo (LuCI i18n compiler)"
         run: |
           set -e
+          git clone -q --depth 1 https://github.com/openwrt/luci /tmp/luci-build
+          make -C /tmp/luci-build/modules/luci-base/src po2lmo
+          mkdir -p build
+          cp /tmp/luci-build/modules/luci-base/src/po2lmo build/po2lmo
+          chmod +x build/po2lmo
+          build/po2lmo 2>&1 | head -1 || true
+
+      - name: Build OpenWrt apk
+        run: |
+          set -o pipefail -e
           CORE_VERSION=$(python3 -c "import json;print(json.load(open('/build/dist/dist.json'))['version'])")
           VERSION="${{ inputs.version }}"
           VERSION=${VERSION:-"${CORE_VERSION}-r${GITHUB_RUN_NUMBER}"}
           echo "PACKAGE_VERSION=$VERSION" >> "$GITHUB_ENV"
           mkdir -p build dist
           gzip -9 -n -c /build/dist/concord > build/concord.gz
-          python3 build-root.py "$GITHUB_WORKSPACE/build/root" --cpu aarch64 --core "$GITHUB_WORKSPACE/build/concord.gz"
-          python3 pack.py "$GITHUB_WORKSPACE/build/root" "dist/luci-app-nikki-concord-${VERSION}_${PKG_ARCH}.apk"
+          {
+            python3 build-root.py "$GITHUB_WORKSPACE/build/root" --cpu aarch64 --core "$GITHUB_WORKSPACE/build/concord.gz"
+            python3 pack.py "$GITHUB_WORKSPACE/build/root" "dist/luci-app-nikki-concord-${VERSION}_${PKG_ARCH}.apk"
+          } 2>&1 | tee build.log
           (cd dist && sha256sum "luci-app-nikki-concord-${VERSION}_${PKG_ARCH}.apk" > "SHA256SUMS-r${GITHUB_RUN_NUMBER}")
           ls -la dist
+
+      - name: Show build log tail on failure
+        if: failure()
+        run: |
+          if [ -f build.log ]; then tail -n 80 build.log | sed 's/^/::error::/'; fi
 
       - name: Upload apk artifact
         uses: actions/upload-artifact@v4
