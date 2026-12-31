@@ -1,0 +1,96 @@
+name: npu-wire-once
+
+on:
+  push:
+    paths:
+      - ".github/workflows/npu-wire-once.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  wire:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch build-root.py with NPU integration
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build-root.py")
+          s = p.read_text()
+
+          old = (
+              'config = replace_once(\n'
+              '    config,\n'
+              '    "\\toption \'fast_reload\' \'0\'\\n",\n'
+              '    "\\toption \'fast_reload\' \'0\'\\n\\toption \'force_restart\' \'0\'\\n",\n'
+              ')\n'
+          )
+          new = old + (
+              'config = replace_once(\n'
+              '    config,\n'
+              '    "\\toption \'dummy_device\' \'nikki-dummy\'\\n",\n'
+              '    "\\toption \'dummy_device\' \'nikki-dummy\'\\n\\toption \'npu_offload\' \'1\'\\n",\n'
+              ')\n'
+          )
+          assert s.count(old) == 1, "config anchor"
+          s = s.replace(old, new, 1)
+
+          old = (
+              '    } | nft -f - && nft list table inet nikkic >/dev/null 2>&1 &&\n'
+              '        rm -f "$TEMP_DIR/hijack-guard" "$TEMP_DIR/hijack-guard-backup.nft"\n'
+              ')\n'
+          )
+          new = (
+              '    } | nft -f - && nft list table inet nikkic >/dev/null 2>&1 &&\n'
+              '        rm -f "$TEMP_DIR/hijack-guard" "$TEMP_DIR/hijack-guard-backup.nft" || return 1\n'
+              '    "$SH_DIR/npu.sh" apply || log "Proxy" "NPU direct-TUN offload unavailable; keeping the CPU TUN path."\n'
+              ')\n'
+          )
+          assert s.count(old) == 1, "install_hijack_table anchor"
+          s = s.replace(old, new, 1)
+
+          old = (
+              '    \'\\texec 8>>"$TEMP_DIR/fw4-include.lock" || return 1\\n\'\n'
+              '    \'\\tflock -x 8 || return 1\\n\'\n'
+              '    + hijack_cleanup + \')\\n\\n\'\n'
+          )
+          new = (
+              '    \'\\texec 8>>"$TEMP_DIR/fw4-include.lock" || return 1\\n\'\n'
+              '    \'\\tflock -x 8 || return 1\\n\'\n'
+              '    \'\\t"$SH_DIR/npu.sh" disable >/dev/null 2>&1 || :\\n\'\n'
+              '    + hijack_cleanup + \')\\n\\n\'\n'
+          )
+          assert s.count(old) == 1, "cleanup_hijack anchor"
+          s = s.replace(old, new, 1)
+
+          old = 'put("etc/nikkic/scripts/cn-bypass.sh", project / "files/cn-bypass.sh", 0o755)\n'
+          new = old + 'put("etc/nikkic/scripts/npu.sh", project / "files/npu.sh", 0o755)\n'
+          assert s.count(old) == 1, "scripts anchor"
+          s = s.replace(old, new, 1)
+
+          old = '    put("usr/libexec/nikkic-log", log_writer, 0o755)\n'
+          new = old + (
+              '    npu_bin = Path(tmp) / "nikkic-npu"\n'
+              '    subprocess.run(\n'
+              '        [zig, "cc", "-target", f"{args.cpu}-linux-musl", "-static", "-Os", "-s",\n'
+              '         "-std=c11", "-Wall", "-Wextra", "-Werror",\n'
+              '         f"-ffile-prefix-map={project}=/build",\n'
+              '         str(project / "files/npu/nikkic-npu.c"), "-o", str(npu_bin)],\n'
+              '        check=True,\n'
+              '    )\n'
+              '    put("usr/libexec/nikkic/nikkic-npu", npu_bin, 0o755)\n'
+          )
+          assert s.count(old) == 1, "bounded-log anchor"
+          s = s.replace(old, new, 1)
+
+          p.write_text(s)
+          print("build-root.py patched")
+          PY
+          git rm -q .github/workflows/npu-wire-once.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add build-root.py
+          git commit -m "build: wire nikkic-npu helper and NPU hooks into build-root.py"
+          git push
