@@ -1,0 +1,134 @@
+name: build-apk
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version, e.g. 0.1.1-r57 (default: core version + run number)"
+        required: false
+        default: ""
+  push:
+    branches: [ "main" ]
+    paths:
+      - ".github/workflows/build-apk.yml"
+      - "core/**"
+      - "files/**"
+      - "build-root.py"
+      - "pack.py"
+      - "reference/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  UPSTREAM_OWNER: concord-net
+  UPSTREAM_REPO: concord
+  TARGET: aarch64-unknown-linux-musl
+  PKG_ARCH: aarch64_cortex-a53
+  RUSTUP_TOOLCHAIN: "1.100.0"
+
+jobs:
+  build:
+    name: Build ZX279133 aarch64 apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout this fork
+        uses: actions/checkout@v4
+
+      - name: Read pinned upstream revision
+        id: rev
+        run: echo "revision=$(cat core/upstream-revision)" >> "$GITHUB_OUTPUT"
+
+      - name: Download and patch upstream concord
+        run: |
+          set -e
+          sudo mkdir -p /build
+          sudo chown "$USER" /build
+          mkdir -p /build/upstream
+          curl -fsSL --retry 3 -o /build/upstream.tar.gz \
+            "https://github.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/archive/${{ steps.rev.outputs.revision }}.tar.gz"
+          tar xzf /build/upstream.tar.gz -C /build/upstream --strip-components=1
+          cd /build/upstream
+          for p in "$GITHUB_WORKSPACE"/core/concord.patch \
+                   "$GITHUB_WORKSPACE"/core/concord-openwrt-controller.patch \
+                   "$GITHUB_WORKSPACE"/core/concord-ts-controller.patch; do
+            echo "== applying $(basename "$p")"
+            git apply --check "$p"
+            git apply "$p"
+          done
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build clang libclang-dev perl pkg-config make
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install musl cross toolchain
+        working-directory: /build
+        run: |
+          set -e
+          curl -fsSL --retry 3 -o musl-tools.tar.xz \
+            "https://github.com/cross-tools/musl-cross/releases/download/20261001/${TARGET}.tar.xz"
+          echo "7bf54ef24ecbca3f418e6b74ddc055e3a23b2cbf31ffc0b9a25775189df344ad  musl-tools.tar.xz" | sha256sum -c -
+          tar -xf musl-tools.tar.xz
+          echo "/build/${TARGET}/bin" >> "$GITHUB_PATH"
+          key=${TARGET//-/_}
+          {
+            echo "CC_$key=${TARGET}-gcc"
+            echo "CXX_$key=${TARGET}-g++"
+            echo "AR_$key=${TARGET}-ar"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_$key=--sysroot=/build/${TARGET}/${TARGET}/sysroot"
+            echo "CARGO_TARGET_${key^^}_LINKER=${TARGET}-gcc"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Zig (bounded-log.c)
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Build concord core (aarch64 musl, jemalloc, 4 KiB pages)
+        working-directory: /build/upstream
+        env:
+          JEMALLOC_SYS_WITH_LG_PAGE: "12"
+        run: |
+          set -e
+          rustc -vV | grep -F "host: x86_64-unknown-linux-gnu"
+          cargo run --locked -p xtask -- dist --target "$TARGET" --out /build/dist
+          cat /build/dist/dist.json
+          file /build/dist/concord
+          readelf -l /build/dist/concord | grep -E "INTERP|LOAD" || true
+
+      - name: Build OpenWrt apk
+        run: |
+          set -e
+          CORE_VERSION=$(python3 -c "import json;print(json.load(open('/build/dist/dist.json'))['version'])")
+          VERSION="${{ inputs.version }}"
+          VERSION=${VERSION:-"${CORE_VERSION}-r${GITHUB_RUN_NUMBER}"}
+          echo "PACKAGE_VERSION=$VERSION" >> "$GITHUB_ENV"
+          mkdir -p build dist
+          gzip -9 -n -c /build/dist/concord > build/concord.gz
+          python3 build-root.py "$GITHUB_WORKSPACE/build/root" --cpu aarch64 --core "$GITHUB_WORKSPACE/build/concord.gz"
+          python3 pack.py "$GITHUB_WORKSPACE/build/root" "dist/luci-app-nikki-concord-${VERSION}_${PKG_ARCH}.apk"
+          (cd dist && sha256sum "luci-app-nikki-concord-${VERSION}_${PKG_ARCH}.apk" > "SHA256SUMS-r${GITHUB_RUN_NUMBER}")
+          ls -la dist
+
+      - name: Upload apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-nikki-concord-${{ env.PACKAGE_VERSION }}_${{ env.PKG_ARCH }}
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS-*
+          if-no-files-found: error
