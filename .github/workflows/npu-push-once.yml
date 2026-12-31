@@ -1,0 +1,41 @@
+name: npu-push-once
+
+on:
+  push:
+    paths:
+      - ".github/workflows/npu-push-once.yml"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch NPU integration files and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p files/npu
+          curl -fsSL --retry 3 "https://aka.doubaocdn.com/s/LK3v2iifug" -o files/npu/nikkic-npu.c
+          curl -fsSL --retry 3 "https://aka.doubaocdn.com/s/k8H0umA7ES" -o files/npu.sh
+          curl -fsSL --retry 3 "https://aka.doubaocdn.com/s/HRQcGjm50S" -o docs/ZX279133-ADAPTATION.md
+          curl -fsSL --retry 3 "https://aka.doubaocdn.com/s/wEjNqu8VAu" -o README.md
+          chmod 755 files/npu.sh
+          grep -q nikkic-npu tun-sync files/npu.sh
+          grep -q npu_offload build-root.py
+          wc -c files/npu/nikkic-npu.c files/npu.sh docs/ZX279133-ADAPTATION.md README.md
+          git rm -q .github/workflows/npu-push-once.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add files/npu/nikkic-npu.c files/npu.sh docs/ZX279133-ADAPTATION.md README.md
+          git commit -m "feat(npu): ZX279133 NPU direct-TUN offload helper, init hooks and docs"
+          git push
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/build-apk.yml/dispatches" \
+            -d '{"ref":"main"}'
