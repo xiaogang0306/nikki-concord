@@ -62,6 +62,11 @@ config = replace_once(
     "\toption 'fast_reload' '0'\n",
     "\toption 'fast_reload' '0'\n\toption 'force_restart' '0'\n",
 )
+config = replace_once(
+    config,
+    "\toption 'dummy_device' 'nikki-dummy'\n",
+    "\toption 'dummy_device' 'nikki-dummy'\n\toption 'npu_offload' '1'\n",
+)
 put("etc/config/nikkic", config, 0o600)
 
 init = renamed((upstream / "nikki.init").read_text())
@@ -532,7 +537,8 @@ install_hijack_table() (
         printf 'table inet nikkic\\ndelete table inet nikkic\\n'
         cat "$rendered"
     } | nft -f - && nft list table inet nikkic >/dev/null 2>&1 &&
-        rm -f "$TEMP_DIR/hijack-guard" "$TEMP_DIR/hijack-guard-backup.nft"
+        rm -f "$TEMP_DIR/hijack-guard" "$TEMP_DIR/hijack-guard-backup.nft" || return 1
+    "$SH_DIR/npu.sh" apply || log "Proxy" "NPU direct-TUN offload unavailable; keeping the CPU TUN path."
 )
 
 service_run_state() {
@@ -1777,6 +1783,7 @@ init = replace_once(
     '\t[ -d "$TEMP_DIR" ] || return 0\n'
     '\texec 8>>"$TEMP_DIR/fw4-include.lock" || return 1\n'
     '\tflock -x 8 || return 1\n'
+    '\t"$SH_DIR/npu.sh" disable >/dev/null 2>&1 || :\n'
     + hijack_cleanup + ')\n\n'
     'abort_hijack() {\n'
     '\tlog "Proxy" "Hijack failed. Cleaning up routing and firewall changes."\n'
@@ -2033,6 +2040,7 @@ put("etc/nikkic/scripts/health.sh", project / "files/health.sh", 0o755)
 put("etc/nikkic/scripts/update-dashboard.sh", project / "files/update-dashboard.sh", 0o755)
 put("etc/nikkic/scripts/upgrade.sh", project / "files/upgrade.sh", 0o755)
 put("etc/nikkic/scripts/cn-bypass.sh", project / "files/cn-bypass.sh", 0o755)
+put("etc/nikkic/scripts/npu.sh", project / "files/npu.sh", 0o755)
 core = args.core
 core_dir = "usr/libexec/nikkic"
 binary = gzip.decompress(core.read_bytes())
@@ -2055,6 +2063,15 @@ with tempfile.TemporaryDirectory() as tmp:
         check=True,
     )
     put("usr/libexec/nikkic-log", log_writer, 0o755)
+    npu_bin = Path(tmp) / "nikkic-npu"
+    subprocess.run(
+        [zig, "cc", "-target", f"{args.cpu}-linux-musl", "-static", "-Os", "-s",
+         "-std=c11", "-Wall", "-Wextra", "-Werror",
+         f"-ffile-prefix-map={project}=/build",
+         str(project / "files/npu/nikkic-npu.c"), "-o", str(npu_bin)],
+        check=True,
+    )
+    put("usr/libexec/nikkic/nikkic-npu", npu_bin, 0o755)
 put("usr/share/licenses/luci-app-nikkic/LICENSE", reference / "LICENSE")
 
 
