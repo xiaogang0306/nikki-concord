@@ -1,0 +1,29 @@
+name: export-ts-pr-branch
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - ".github/workflows/export-ts-pr-branch.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create clean branch from upstream main with TS patch
+        run: |
+          set -e
+          curl -fsSL --retry 3 https://aka.doubaocdn.com/s/A1MxRYUz6j -o /tmp/ts.patch
+          git config user.name 'xiaogang0306'
+          git config user.email 'xiaog0306@gmail.com'
+          git checkout -B feat/ts-controller-port cd0aeb7f2031c2718d22da5b9823187dafa7b893
+          cp /tmp/ts.patch core/concord-ts-controller.patch
+          git add core/concord-ts-controller.patch
+          git commit -m 'feat(core): allow secret-protected dashboard port over Tailscale inbound'
+          git push -f origin HEAD:refs/heads/feat/ts-controller-port
