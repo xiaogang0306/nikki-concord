@@ -1,0 +1,32 @@
+name: push-apk-workflow
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - ".github/workflows/push-apk-workflow.yml"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update build-apk.yml and dispatch build
+        run: |
+          set -e
+          curl -fsSL --retry 3 https://aka.doubaocdn.com/s/6RcYVxo6Cv -o .github/workflows/build-apk.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add .github/workflows/build-apk.yml
+          git rm .github/workflows/push-apk-workflow.yml
+          git commit -m 'ci: build host po2lmo in build-apk workflow'
+          git push
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/xiaogang0306/nikki-concord/actions/workflows/build-apk.yml/dispatches \
+            -d '{"ref":"main"}'
