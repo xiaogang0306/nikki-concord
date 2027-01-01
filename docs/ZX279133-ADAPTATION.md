@@ -84,14 +84,14 @@ r3 安装后 `/etc/nikkic/run/core/geoip.metadb` 缺失，核心在 `[INFO] Can'
 
 光猫固件升级后系统 `/etc/init.d/tailscale` 会被重新启用并启动 `tailscaled`，而 nikkic 的运行 profile 同时启用了内置 `mesh.tailscale`。本版新增 `/etc/nikkic/scripts/tailscale-guard.sh`，在核心启动前检查运行 profile：仅当 `.mesh.tailscale.enable=true` 时自动 `disable` + `stop` 系统 Tailscale；未启用内置 Tailscale 时不动系统服务。
 
-## 三、后续在 Rust 内核里接入 NPU/SEC 的落点
+## 四、后续在 Rust 内核里接入 NPU/SEC 的落点
 
 1. **UAPI 契约**：对齐 ZWRT `package/kernel/nnp/src/nnp_uapi.h`（`/dev/nnp`，magic `'V'`，旧 `'N'` 由驱动归一化），结构体大小由内核 `_Static_assert` 锁定。
 2. **SEC / KTLS**：若后续上游 Concord 提供出口 hook，可评估 `/dev/zx*-sec` 与 KTLS 发送路径；当前不宣称支持。
 3. **开关透传**：如接入 SEC，可在 procd 启动核心时透传与 prism-rs 对齐的环境变量。
 4. **交叉编译**：核心二进制按 `pack.py` 的 ELF 架构校验（aarch64，machine ID 183），辅助工具用 Zig 静态编译。
 
-## 四、补丁顺序
+## 五、补丁顺序
 
 `core/` 下的补丁在构建时按以下顺序套用到 pinned 版本的 Concord 源码（版本号见 `core/upstream-revision`）：
 
