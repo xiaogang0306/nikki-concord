@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -120,6 +120,16 @@ jobs:
           chmod +x build/po2lmo
           build/po2lmo 2>&1 | head -1 || true
 
+      - name: Download GeoIP MMDB for offline first boot
+        run: |
+          set -e
+          mkdir -p build
+          # meta-rules-dat publishes rolling content under the "latest" tag.
+          curl -fsSL --retry 3 -o build/geoip.metadb \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb"
+          test "$(stat -c%s build/geoip.metadb)" -gt 1048576
+          sha256sum build/geoip.metadb | tee build/geoip.metadb.sha256
+
       - name: Build OpenWrt apk
         run: |
           set -o pipefail -e
@@ -130,7 +140,8 @@ jobs:
           mkdir -p build dist
           gzip -9 -n -c /build/dist/concord > build/concord.gz
           {
-            python3 build-root.py "$GITHUB_WORKSPACE/build/root" --cpu aarch64 --core "$GITHUB_WORKSPACE/build/concord.gz"
+            python3 build-root.py "$GITHUB_WORKSPACE/build/root" --cpu aarch64 --core "$GITHUB_WORKSPACE/build/concord.gz" \
+              --geoip-mmdb "$GITHUB_WORKSPACE/build/geoip.metadb"
             python3 pack.py "$GITHUB_WORKSPACE/build/root" "dist/luci-app-nikki-concord-${VERSION}_${PKG_ARCH}.apk"
           } 2>&1 | tee build.log
           (cd dist && sha256sum "luci-app-nikki-concord-${VERSION}_${PKG_ARCH}.apk" > "SHA256SUMS-r${GITHUB_RUN_NUMBER}")
@@ -149,3 +160,18 @@ jobs:
             dist/*.apk
             dist/SHA256SUMS-*
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zx279133-r${{ github.run_number }}
+          name: luci-app-nikki-concord ${{ env.PACKAGE_VERSION }} (ZX279133 aarch64)
+          body: |
+            - Package: `luci-app-nikki-concord ${{ env.PACKAGE_VERSION }}` (`${{ env.PKG_ARCH }}`)
+            - Source commit: `${{ github.sha }}`
+            - Pinned Concord core: `${{ steps.rev.outputs.revision }}`
+            - Bundles `geoip.metadb` for offline first boot, system Tailscale conflict guard, and corrected experimental NPU TUN helper.
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS-*
