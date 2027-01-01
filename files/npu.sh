@@ -1,19 +1,26 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# nikkic NPU direct-TUN offload control (ZTE ZX279133 / ZX279132).
+# nikkic NPU TUN control helper (ZTE ZX279133 / ZX279132).
 #
-# Mirrors the prism-rs approach: tell the kernel NPU driver (/dev/nnp, fallback
-# /dev/zx279133-ctl) which TUN device carries proxied flows (Fake-IP ranges) and
-# which destinations may bypass the CPU/TUN path (RFC reserved ranges, optional
-# China mainland CIDR bypass). Only active in TUN dataplane mode; any failure
-# leaves nikki-concord running on its normal CPU TUN path.
+# Talks to the kernel NPU driver (/dev/nnp, fallback /dev/zx279133-ctl) using
+# the prism-rs compatible TUN v2 ioctl: synchronises the TUN device name, LAN
+# device, Fake-IP ranges, optional China mainland bypass ranges and the TCP/UDP
+# destination-port bitmap. Any failure leaves nikki-concord on its normal CPU
+# TUN path.
+#
+# IMPORTANT: on current ZWRT kmod-nnp the driver consumes only the port bitmap
+# and enabled flags (APPLY_FULL); bypass/ACL/fwmark/dl-direct request fields are
+# ignored and S_DL_DIRECT_READY is never set. This helper therefore provides
+# Fake-IP/port-bitmap metadata assist only - it does not offload the dataplane
+# and is opt-in (routing.npu_offload defaults to 0).
 #
 # Usage: npu.sh apply|disable|status [--json]
 
 NPU_BIN="${NIKKIC_NPU_BIN:-/usr/libexec/nikkic/nikkic-npu}"
 SH_DIR="${SH_DIR:-/etc/nikkic/scripts}"
 . "$SH_DIR/include.sh" 2>/dev/null || :
+. /lib/functions.sh 2>/dev/null || :
 TEMP_DIR="${TEMP_DIR:-/var/run/nikkic}"
 RUN_PROFILE_PATH="${RUN_PROFILE_PATH:-/etc/nikkic/run/config.yaml}"
 
@@ -49,7 +56,7 @@ npu_apply() {
 
 	local npu_offload tun_enable ipv6 proxy_ipv6 bypass_cn
 	config_load nikkic 2>/dev/null || :
-	config_get_bool npu_offload "routing" "npu_offload" 1
+	config_get_bool npu_offload "routing" "npu_offload" 0
 	if [ "$npu_offload" = 0 ]; then
 		npu_disable
 		return 0
@@ -103,10 +110,19 @@ npu_apply() {
 		--ppu-dport 1 \
 		--dl-direct 1 \
 		--route-fib 1 || {
-		npu_log "NPU direct-TUN offload failed for dev=$tun_device lan=$lan_dev; keeping CPU TUN path."
+		npu_log "NPU TUN sync failed for dev=$tun_device lan=$lan_dev; keeping CPU TUN path."
 		return 1
 	}
-	npu_log "NPU direct-TUN offload armed: dev=$tun_device lan=$lan_dev fake4=$fake_ip4 fwmark=$tun_fw_mark bypass_cn=$bypass_cn ipv6=$ipv6."
+	local status_json
+	status_json=$("$NPU_BIN" tun-stat --json 2>/dev/null || :)
+	case "$status_json" in
+		*'"dl_direct_ready":true'*)
+			npu_log "NPU TUN sync applied (driver reports dl_direct_ready=1): dev=$tun_device lan=$lan_dev fake4=$fake_ip4 fwmark=$tun_fw_mark bypass_cn=$bypass_cn ipv6=$ipv6." ;;
+		*'"active":true'*)
+			npu_log "NPU TUN assist synced (Fake-IP/port-bitmap only, dl_direct_ready=0; CPU TUN data path unchanged): dev=$tun_device lan=$lan_dev fake4=$fake_ip4 fwmark=$tun_fw_mark bypass_cn=$bypass_cn ipv6=$ipv6." ;;
+		*)
+			npu_log "NPU TUN sync requested but driver status is unavailable: dev=$tun_device lan=$lan_dev; keeping CPU TUN path." ;;
+	esac
 	return 0
 }
 

@@ -26,44 +26,63 @@
 - 核心默认解压到内存运行（RAM 模式），Flash 直装作为可选项，沿用上游策略。
 - 不引入新的常驻后台组件；去广告 / 规则集等仍走既有 tmpfs 与 nft set 机制。
 
-## 二、中兴 NPU 硬件卸载（NPU direct-TUN offload）
+## 二、中兴 NPU TUN 控制（Fake-IP/端口位图辅助，当前无完整数据面卸载）
 
-参照 ZWRT 仓库里的 [luci-app-prism](https://github.com/fxfall/ZWRT/tree/master/package/fxfall/luci-app-prism)，本 fork 采用与 prism-rs 相同的内核接口：`kmod-nnp` 提供的 `/dev/nnp`（旧名 `/dev/zx279133-ctl`）上 `NNP_IOC_TUN_CFG_V2`（ioctl 0x0e，216 字节结构体，兼容旧 `'N'` magic）的 **TUN v2 二进制控制面**。内核按这份配置在 LAN 入方向做硬件判定：
+参照 ZWRT 仓库里的 [luci-app-prism](https://github.com/fxfall/ZWRT/tree/master/package/fxfall/luci-app-prism)，本 fork 采用与 prism-rs 相同的内核接口：`kmod-nnp` 提供的 `/dev/nnp`（旧名 `/dev/zx279133-ctl`）上 `NNP_IOC_TUN_CFG_V2`（ioctl 0x0e，216 字节结构体，兼容旧 `'N'` magic）的 **TUN v2 二进制控制面**。
 
-- 目的地址落在 **Fake-IP 网段**（v4 `dns.fake-ip-range`，v6 `dns.fake-ip-range6`）的流量交给 `nikkic` TUN，进入 Concord 规则引擎与代理链路；
-- 目的地址命中 **bypass 区间**（RFC 保留段 + 可选的中国大陆 CIDR 集合 + 可选 ACL）的流量直接走 NPU 硬件转发，不再经过 CPU/TUN；
-- 端口位图（`--dport-mode all --ppu-dport 1`）覆盖全部 TCP/UDP 目的端口，并打开 `route-fib` 与 `dl-direct`。
+### 实测结论（ZWRT r34 / 内核 7.3.10，`kmod-nnp` 源码 `ae810f2`）
+
+- **驱动没有实现完整数据面卸载**：`nnp_ctl_cdev.c` 的 `APPLY_FULL` 只读取 `port_bitmap_ptr/bytes` 和 `ENABLED/active`，据此设置 `tun_enabled / tun_active / ppu_tun_armed / ppu_dport_armed / fw_loaded`；`fakeip/lan/fwmark/bypass` 等字段被忽略，`DIRECT_BATCH` 只增减计数器，`S_DL_DIRECT_READY` 从未置位。
+- **Fake-IP 硬件识别是驱动自动完成的**：`nnp_kmod.c` 自动 seed SDT15（64 buckets，固定 `198.18.0.0/15`）并把命中包 punt 回 CPU，因此 `rx_fakeip_hits` 会增长，但这只代表硬件识别出 Fake-IP 包，不代表数据面绕过了 CPU/TUN。
+- **对比测试没有可测收益**：在光猫透明代理下下载海外 100 MB 文件交替开关 NPU 配置：单连接 3 轮开启 9.45 MiB/s、0.0537 CPU秒/MB、整机 CPU 45.5%，关闭 9.44 MiB/s、0.0530 CPU秒/MB、整机 CPU 42.7%；双并发各 2 轮开启 16.24/16.31 MiB/s、CPU 0.0636/0.0696 s/MB，关闭 16.45/17.86 MiB/s、CPU 0.0609/0.0639 s/MB。关闭 NPU 开关后 `rx_fakeip` 计数仍继续增长，说明该计数来自驱动自动逻辑，与本 helper 无关。
+- 早期文档/日志中的 “NPU direct-TUN offload armed” 表述过强，已按上述事实更正；helper 默认改为**关闭**（`routing.npu_offload` 默认 `0`），作为实验性诊断项保留。
 
 ### 实现组成
 
 1. **`files/npu/nikkic-npu.c` → `/usr/libexec/nikkic/nikkic-npu`**
-   参照 ZWRT `luci-app-prism/src/prism-mem.c`（MIT）重写的精简版 NPU TUN 控制工具，只保留 nikki-concord 需要的 `tun-sync / tun-disable / tun-stat / tun-get` 子命令，UAPI 结构体与 ioctl 号（`_IOWR('N', 0x0e, 216B) = 0xc0d84e0e`）用 `_Static_assert` 锁死：
+   参照 ZWRT `luci-app-prism/src/prism-mem.c`（MIT）重写的精简版 NPU TUN 控制工具，保留 `tun-sync / tun-disable / tun-stat / tun-get` 子命令，UAPI 结构体与 ioctl 号（`_IOWR('N', 0x0e, 216B) = 0xc0d84e0e`）用 `_Static_assert` 锁死：
    - 默认设备名 `nikkic`、Fake-IP 默认 `198.18.0.1/16`；IPv6 Fake-IP 缺省回退 `fc00::/18`（与 prism 一致）；
-   - CN 列表默认指向 `/usr/share/nikkic/cn-bypass/geoip_cn.nft` / `geoip6_cn.nft`，解析器直接支持 nft interval-set 文本（`elements = { 1.0.1.0/24, ... }`），无需额外转换；
-   - 区间排序合并后 v4 4370 段、v6 2326 段，远低于内核 16384 段上限；端口位图为全部 TCP/UDP 端口开启、排除 0 和 53（与 prism 默认一致）；
-   - 已用 LD_PRELOAD 拦截 ioctl 与 prism `prism-mem` 对照：相同模式下生成的 216 字节请求头、bypass v4/v6 数组哈希、16 KiB 端口位图哈希逐字节一致；
-   - 另外支持 `--dry-run` 只打印合并后区间数。
-   由 `build-root.py` 用 Zig `cc -target aarch64-linux-musl -static -Os -s` 静态编译并打包（与 `nikkic-log` 同一方式），不依赖目标机 libc 版本。
+   - CN 列表默认指向 `/usr/share/nikkic/cn-bypass/geoip_cn.nft` / `geoip6_cn.nft`，解析器直接支持 nft interval-set 文本；
+   - 端口位图为全部 TCP/UDP 端口开启、排除 0 和 53（与 prism 默认一致）；
+   - 字段与 prism `prism-mem` 对照，216 字节请求头、bypass v4/v6 数组、16 KiB 端口位图逐字节一致（供后续驱动实现完整卸载时复用）；
+   - 支持 `--dry-run` 只打印合并后区间数。
+   由 `build-root.py` 用 Zig `cc -target aarch64-linux-musl -static -Os -s` 静态编译并打包，不依赖目标机 libc 版本。
 
 2. **`files/npu.sh` → `/etc/nikkic/scripts/npu.sh`**
    `apply | disable | status [--json]` 三个子命令：
    - 仅当 TUN 数据面在线（`$TEMP_DIR/tun-device` 或 profile `.tun.device` 存在且网卡 UP）且 DNS 为 `fake-ip` 时才下发；
-   - 从 UCI 读取 `routing.npu_offload`（默认 `1`）、`routing.tun_fw_mark`、`proxy.ipv6_proxy`、`proxy.bypass_china_mainland_ip`，从运行 profile 读取 Fake-IP 网段；
+   - 从 UCI 读取 `routing.npu_offload`（默认 `0`，需显式开启）、`routing.tun_fw_mark`、`proxy.ipv6_proxy`、`proxy.bypass_china_mainland_ip`，从运行 profile 读取 Fake-IP 网段；
    - LAN 设备按 `network.lan.device` → `network.lan.ifname` → `br-lan` 顺序解析；
-   - 调用 `nikkic-npu tun-sync --dev <tun> --lan <lan> --fwmark <mark> --fake4 <range> --fake6 <range6> --dataplane tun --dport-mode all --bypass-cn <N> --ipv6 <N> --cn4-file ... --ppu-dport 1 --dl-direct 1 --route-fib 1`；
-   - `disable` 调 `nikkic-npu tun-disable` 关闭内核侧卸载。
+   - 调用 `nikkic-npu tun-sync ...`，随后读取 `tun-stat --json`，仅在 `dl_direct_ready=true` 时记录“已卸载”，否则明确记录“仅 Fake-IP/端口位图同步，CPU TUN 路径不变”；
+   - `disable` 调 `nikkic-npu tun-disable`（注：即使 disable，驱动自动 Fake-IP 识别计数仍可能增长）。
 
 3. **init 钩子（`build-root.py` 生成的 `/etc/init.d/nikkic`）**
-   - `install_hijack_table` 成功安装 nft 劫持表之后立刻 `npu.sh apply`（启动与热重载/刷新劫持表都走这里，参数变化会重新下发）；失败只记日志，不阻断服务，自动回退到普通 CPU TUN 路径；
-   - `cleanup_hijack` 开头（持有 fw4 include 锁后）先 `npu.sh disable`，停止/失败回滚/切换模式时不会残留内核卸载状态。
+   - `install_hijack_table` 成功安装 nft 劫持表之后调用 `npu.sh apply`（开关开启时才会下发）；失败只记日志，不阻断服务；
+   - `cleanup_hijack` 开头（持有 fw4 include 锁后）先 `npu.sh disable`，停止/失败回滚/切换模式时清理内核状态。
 
 ### 开关与边界
 
-- UCI：`nikkic.routing.npu_offload`，默认 `1`，设为 `0` 则 `apply` 时直接 `tun-disable`；另可用环境变量 `NIKKIC_NPU_DISABLE=1` 强制关闭。
+- UCI：`nikkic.routing.npu_offload`，默认 `0`；设为 `1` 才会调用 `tun-sync`，另可用环境变量 `NIKKIC_NPU_DISABLE=1` 强制关闭。
 - 设备不存在（无 `/dev/nnp`、无 `/dev/zx279133-ctl`）、非 TUN 模式、或 helper 下发出错时均安全降级，无副作用。
-- 仍是 **粗粒度** 卸载：内核只看 Fake-IP 网段 / bypass 区间 / 端口位图，无法理解 Concord 的域名规则；因此只有在开启 `proxy.bypass_china_mainland_ip` 时才会把大陆 CIDR 交给 NPU 直通，否则大陆流量仍进 TUN 由核心规则决定。
-- 仍未实现 **SEC / KTLS** 侧卸载：Concord 是 Rust 内核，没有中兴 SEC 的 UAPI hook，也没有 KTLS 发送路径；prism-rs 的 `*_NO_HW_SEC` / `*_NO_KTLS` 环境变量在 Concord 中不适用。
-- 供排障使用：`/etc/nikkic/scripts/npu.sh status --json` 输出内核侧 `active / ppu_tun_armed / ppu_dport_armed / dl_direct_ready` 与命中计数（`rx_fakeip_hits`、`rx_route_hits`、`rx_cn_acl_bypasses` 等）。
+- 当前只做 **Fake-IP/端口位图元数据同步**，不宣称数据面卸载；`tun-stat` 中 `tun/lan/flags/route_fwmark/bypass_*` 等配置回读字段因内核 `GET_STATS` 不回填而为空/0，不代表实际下发配置为空。
+- 仍未实现 **SEC / KTLS** 侧卸载：Concord 是 Rust 内核，没有中兴 SEC 的 UAPI hook，也没有 KTLS 发送路径。
+- 供排障使用：`/etc/nikkic/scripts/npu.sh status --json` 输出内核侧 `active / ppu_tun_armed / ppu_dport_armed / dl_direct_ready` 与计数（`rx_fakeip_hits`、`rx_route_hits`、`rx_cn_acl_bypasses` 等）。
+
+## 三、部署相关问题修复
+
+### 1. `npu.sh` 缺少 `/lib/functions.sh`
+
+r3 包里的 `npu.sh` 调用了 `config_get_bool/config_get` 却没有先 source `/lib/functions.sh`，导致光猫上 `config_get_bool: not found`。本版已补上 `. /lib/functions.sh 2>/dev/null || :`。
+
+### 2. `geoip.metadb` 未随包交付导致首次启动卡住
+
+r3 安装后 `/etc/nikkic/run/core/geoip.metadb` 缺失，核心在 `[INFO] Can't find MMDB, start download` 卡住（光猫直连 GitHub 超时）。本版：
+- `build-root.py` 增加 `--geoip-mmdb`，CI 构建时从 MetaCubeX `meta-rules-dat` 下载 `geoip.metadb` 并打包到 `/etc/nikkic/run/core/geoip.metadb`；
+- `/lib/upgrade/keep.d/nikkic` 加入 `/etc/nikkic/run/core/geoip.metadb`，系统升级时保留。
+
+### 3. 系统 Tailscale 与内置 Tailscale 冲突
+
+光猫固件升级后系统 `/etc/init.d/tailscale` 会被重新启用并启动 `tailscaled`，而 nikkic 的运行 profile 同时启用了内置 `mesh.tailscale`。本版新增 `/etc/nikkic/scripts/tailscale-guard.sh`，在核心启动前检查运行 profile：仅当 `.mesh.tailscale.enable=true` 时自动 `disable` + `stop` 系统 Tailscale；未启用内置 Tailscale 时不动系统服务。
 
 ## 三、后续在 Rust 内核里接入 NPU/SEC 的落点
 

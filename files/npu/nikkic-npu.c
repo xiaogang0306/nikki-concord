@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: MIT
 /*
- * nikkic-npu: ZTE ZX279133 / ZX279132 NPU direct-TUN offload helper for
+ * nikkic-npu: ZTE ZX279133 / ZX279132 NPU TUN control helper for
  * luci-app-nikki-concord (OpenWrt / ZWRT optical modem router).
  *
  * Talks to the ZTE NPU control device exposed by kmod-nnp:
  *   /dev/nnp (primary) or /dev/zx279133-ctl (legacy name).
  * Uses the binary TUN v2 ioctl (0x0e, 216-byte request; the legacy 'N' magic
- * is normalized to 'V' by kmod-nnp) to arm the NPU fastpath for LAN traffic:
- *   - destinations inside the Fake-IP ranges are steered into the nikkic TUN;
- *   - destinations inside the bypass ranges (RFC reserved + optional China
- *     mainland CIDR list) are forwarded directly by the NPU, skipping CPU/TUN.
+ * is normalized to 'V' by kmod-nnp) to pass the TUN device, LAN device,
+ * Fake-IP ranges, optional bypass/ACL ranges and the TCP/UDP destination-port
+ * bitmap to the driver.
+ *
+ * Driver caveat (ZWRT kmod-nnp, e.g. ae810f2): APPLY_FULL only consumes the
+ * port bitmap and ENABLED/active flags. The bypass, ACL, fwmark and dl-direct
+ * fields in this request are currently ignored, and S_DL_DIRECT_READY is never
+ * set, so the helper is a Fake-IP/port-bitmap metadata assist rather than a
+ * full dataplane offload. The extra fields are kept for UAPI forward
+ * compatibility.
  *
  * UAPI layout mirrors ZWRT package/kernel/nnp/src/nnp_uapi.h and the user-space
  * reference luci-app-prism/src/prism-mem.c (MIT).

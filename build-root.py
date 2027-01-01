@@ -18,9 +18,16 @@ parser.add_argument("--direct-core", action="store_true", help="Install an uncom
 parser.add_argument("--compressed-core", action="store_true", help="Install the gzip-compressed core and decompress to RAM on startup (default)")
 parser.add_argument("--cpu", choices=("aarch64", "x86_64"), default="aarch64", help="CPU for the package's executables")
 parser.add_argument("--core", type=Path, default=project / "build/concord.gz", help="Gzip-compressed Concord executable")
+parser.add_argument("--geoip-mmdb", type=Path, default=None, help="Bundle a GeoIP MMDB for offline first boot (installed at /etc/nikkic/run/core/geoip.metadb)")
 args = parser.parse_args()
 if args.direct_core and args.compressed_core:
     parser.error("--direct-core and --compressed-core cannot be used together")
+geoip_mmdb = args.geoip_mmdb.resolve() if args.geoip_mmdb else None
+if geoip_mmdb is not None:
+    if not geoip_mmdb.is_file():
+        raise SystemExit(f"GeoIP MMDB not found: {geoip_mmdb}")
+    if geoip_mmdb.stat().st_size < 1024 * 1024:
+        raise SystemExit(f"GeoIP MMDB looks truncated (under 1 MiB): {geoip_mmdb}")
 root = args.root.resolve()
 if root.exists():
     raise SystemExit(f"Destination already exists: {root}")
@@ -65,7 +72,7 @@ config = replace_once(
 config = replace_once(
     config,
     "\toption 'dummy_device' 'nikki-dummy'\n",
-    "\toption 'dummy_device' 'nikki-dummy'\n\toption 'npu_offload' '1'\n",
+    "\toption 'dummy_device' 'nikki-dummy'\n\toption 'npu_offload' '0'\n",
 )
 put("etc/config/nikkic", config, 0o600)
 
@@ -538,7 +545,7 @@ install_hijack_table() (
         cat "$rendered"
     } | nft -f - && nft list table inet nikkic >/dev/null 2>&1 &&
         rm -f "$TEMP_DIR/hijack-guard" "$TEMP_DIR/hijack-guard-backup.nft" || return 1
-    "$SH_DIR/npu.sh" apply || log "Proxy" "NPU direct-TUN offload unavailable; keeping the CPU TUN path."
+    "$SH_DIR/npu.sh" apply || log "Proxy" "NPU TUN assist unavailable; keeping the CPU TUN path."
 )
 
 service_run_state() {
@@ -1800,6 +1807,14 @@ init = replace_once(init, '\trm -f "$STARTED_FLAG_PATH"\n\tcleanup_hijack\n\t# d
 \t) || return 1
 \t# delete cron
 """)
+# Stop the firmware's system Tailscale before starting a built-in Tailscale
+# mesh, so the two do not fight over routes, DNS or the same tailnet node.
+init = replace_once(
+    init,
+    '\t# start core\n',
+    '\t"$SH_DIR/tailscale-guard.sh" "$RUN_PROFILE_PATH" || log "Tailscale" "System Tailscale conflict guard failed."\n'
+    '\t# start core\n',
+)
 # The procd instance lives in services/nikkic even when its UCI defaults match Nikki.
 init = replace_once(
     init,
@@ -2033,7 +2048,7 @@ put("etc/nikkic/scripts/firewall_include.sh", project / "files/firewall-include.
 keep = renamed((upstream / "nikki.upgrade").read_text()).replace("/run/providers/", "/run/core/providers/")
 put(
     "lib/upgrade/keep.d/nikkic",
-    keep + "/etc/nikkic/run/core/rules/\n/etc/nikkic/run/core/proxies/\n/etc/nikkic/run/core/fake-ip.cache\n/etc/nikkic/run/core/fake-ip6.cache\n/etc/nikkic/run/selections.json\n/etc/nikkic/cn-bypass/\n",
+    keep + "/etc/nikkic/run/core/rules/\n/etc/nikkic/run/core/proxies/\n/etc/nikkic/run/core/fake-ip.cache\n/etc/nikkic/run/core/fake-ip6.cache\n/etc/nikkic/run/core/geoip.metadb\n/etc/nikkic/run/selections.json\n/etc/nikkic/cn-bypass/\n",
 )
 put("etc/nikkic/scripts/core.sh", project / "files/core.sh", 0o755)
 put("etc/nikkic/scripts/health.sh", project / "files/health.sh", 0o755)
@@ -2041,6 +2056,9 @@ put("etc/nikkic/scripts/update-dashboard.sh", project / "files/update-dashboard.
 put("etc/nikkic/scripts/upgrade.sh", project / "files/upgrade.sh", 0o755)
 put("etc/nikkic/scripts/cn-bypass.sh", project / "files/cn-bypass.sh", 0o755)
 put("etc/nikkic/scripts/npu.sh", project / "files/npu.sh", 0o755)
+put("etc/nikkic/scripts/tailscale-guard.sh", project / "files/tailscale-guard.sh", 0o755)
+if geoip_mmdb is not None:
+    put("etc/nikkic/run/core/geoip.metadb", geoip_mmdb, 0o644)
 core = args.core
 core_dir = "usr/libexec/nikkic"
 binary = gzip.decompress(core.read_bytes())
