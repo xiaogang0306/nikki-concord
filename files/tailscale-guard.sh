@@ -10,8 +10,11 @@ profile="${1:-/etc/nikkic/run/config.yaml}"
 [ -f "$profile" ] || exit 0
 command -v yq >/dev/null 2>&1 || exit 0
 
+# Keep only POSIX/busybox-safe pipelines: BusyBox tr on ZWRT mishandles
+# `tr -d '[:space:]'` (it can corrupt "true" into "trl"), so strip the
+# trailing newline via command substitution and lowercase ASCII only.
 enabled=$(yq -M -r '.mesh.tailscale.enable // false' "$profile" 2>/dev/null |
-    tr '[:upper:]' '[:lower:]' | tr -d '[:space:]') || exit 0
+    tr 'A-Z' 'a-z') || exit 0
 case "$enabled" in
     true|yes|on|1) ;;
     *) exit 0 ;;
